@@ -642,6 +642,15 @@ def main(dry_run=False):
         all_dates.extend(parse_dates(data))
         all_shows.extend(parse_shows(data))
 
+    # Each date's response can repeat shows from neighbouring dates.
+    seen, unique = set(), []
+    for sh in all_shows:
+        k = (sh.venue_code, sh.session_id, sh.date_code)
+        if k not in seen:
+            seen.add(k)
+            unique.append(sh)
+    all_shows = unique
+
     if not all_shows:
         print("  ❌ No showtimes found.")
         sys.exit(0)
@@ -662,9 +671,9 @@ def main(dry_run=False):
     new_state["config"] = config_fingerprint(event_code)
     old_state = load_state()
 
-    # State from before fingerprinting has no "config"; treat it as matching.
-    old_config = old_state.get("config", new_state["config"])
-    if old_state and old_config != new_state["config"]:
+    # State saved before fingerprinting existed has no "config"; we can't
+    # tell what it was for, so it is treated as a mismatch (one-time reset).
+    if old_state and old_state.get("config") != new_state["config"]:
         print("  ℹ️  Watch config changed since last run — "
               "resetting baseline, no alert this run.")
         old_state = {}
