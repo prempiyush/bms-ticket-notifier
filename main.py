@@ -6,12 +6,13 @@ State is persisted via a JSON artifact.
 Configure via environment variables or edit the CONFIG below.
 """
 
+import argparse
 import os
 import re
 import sys
 import json
 from html import escape
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
@@ -124,6 +125,36 @@ def parse_bms_url(url):
         if idx + 1 < len(parts):
             result["region_slug"] = parts[idx + 1]
     return result
+
+
+NEXT_DAYS_RE = re.compile(r"^next[\s:_-]*(\d{1,3})(?:\s*d(?:ays?)?)?$", re.I)
+
+
+def expand_dates(raw, today=None):
+    """Turn a BMS_DATES string into a list of YYYYMMDD codes.
+
+    Entries are comma-separated and can be explicit dates ("20260318") or a
+    rolling window "nextN" (also "next 7", "next-7", "next:7d"), meaning
+    today plus the following N-1 days, in IST. Order is kept, duplicates
+    are dropped.
+    """
+    today = today or datetime.now(TZ).date()
+    out = []
+    for tok in (t.strip() for t in raw.split(",")):
+        if not tok:
+            continue
+        m = NEXT_DAYS_RE.match(tok)
+        if m:
+            n = int(m.group(1))
+            codes = [(today + timedelta(days=i)).strftime("%Y%m%d")
+                     for i in range(n)]
+        elif re.fullmatch(r"\d{8}", tok):
+            codes = [tok]
+        else:
+            raise ValueError(
+                f"Invalid BMS_DATES entry {tok!r}: use YYYYMMDD or nextN")
+        out.extend(c for c in codes if c not in out)
+    return out
 
 
 def resolve_region(slug):
@@ -556,9 +587,10 @@ def send_email(subject, changes, shows, movie_info):
 # ──────────────────────────────────────────────────────────────────────
 # MAIN
 # ──────────────────────────────────────────────────────────────────────
-def main():
+def main(dry_run=False):
     now_str = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
-    print(f"[{now_str}] BMS Ticket Checker — CI mode")
+    print(f"[{now_str}] BMS Ticket Checker"
+          f"{' — DRY RUN (no email, state not saved)' if dry_run else ''}")
 
     # Parse config
     parsed = parse_bms_url(CONFIG["url"])
@@ -577,7 +609,11 @@ def main():
     # Determine dates to check
     raw_dates = CONFIG["dates"].strip()
     if raw_dates:
-        date_list = [d.strip() for d in raw_dates.split(",") if d.strip()]
+        try:
+            date_list = expand_dates(raw_dates)
+        except ValueError as e:
+            print(f"  ❌ {e}")
+            sys.exit(1)
     elif url_date:
         date_list = [url_date]
     else:
@@ -617,7 +653,7 @@ def main():
         all_shows,
         CONFIG["theatre"],
         CONFIG["time_period"],
-        CONFIG["dates"],
+        ",".join(date_list) if raw_dates else "",
     )
     print(f"  📊 {len(filtered)} showtime(s) after filters")
 
@@ -643,16 +679,20 @@ def main():
         print(f"\n  ⚡ {len(changes)} change(s) detected:")
         for c in changes:
             print(f"     {c}")
-        # send_email exits non-zero on failure, so state is only saved
-        # once the alert has gone out; the next run will retry it.
-        send_email(
-            f"BMS Alert: {movie_info['name']} - {len(changes)} change(s)",
-            changes, filtered, movie_info,
-        )
+        if dry_run:
+            print("  🧪 Dry run — would send email, skipping.")
+        else:
+            # send_email exits non-zero on failure, so state is only saved
+            # once the alert has gone out; the next run will retry it.
+            send_email(
+                f"BMS Alert: {movie_info['name']} - {len(changes)} change(s)",
+                changes, filtered, movie_info,
+            )
     else:
         print("  ✅ No changes since last check.")
 
-    save_state(new_state)
+    if not dry_run:
+        save_state(new_state)
 
     # Print current status
     print(f"\n  Current status ({len(filtered)} shows):")
@@ -668,4 +708,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser(description="BMS ticket checker")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="fetch and diff, but send no email and save no state")
+    main(dry_run=ap.parse_args().dry_run)

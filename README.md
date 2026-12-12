@@ -31,7 +31,7 @@ Go to **Settings → Secrets and variables → Actions → Variables** and add:
 | Variable | Description | Example |
 |----------|-------------|---------|
 | `BMS_URL` | BookMyShow ticket page URL | `https://in.bookmyshow.com/movies/chennai/.../ET00123456` |
-| `BMS_DATES` | Dates to monitor (YYYYMMDD, comma-separated). Leave empty to auto-detect from URL. | `20260318,20260319` |
+| `BMS_DATES` | Dates to monitor, comma-separated. Each entry is `YYYYMMDD` or `nextN` (today + the following N-1 days, IST, e.g. `next7`, `next10`). They can be mixed. Leave empty to auto-detect from URL. | `20260318,20260319` or `next7` |
 | `BMS_THEATRE` | Filter by theatre name (substring match, comma-separated) | `PVR,IMAX` |
 | `BMS_TIME` | Filter by time period (comma-separated) | `evening,night` |
 
@@ -50,6 +50,8 @@ uv sync --frozen
 cp .env.example .env   # then fill in your values
 uv run main.py
 ```
+
+Add `--dry-run` to fetch and diff without sending email or saving state: `uv run main.py --dry-run`.
 
 Settings are read from `.env` if it exists. Variables already exported in your shell take precedence over `.env`.
 
