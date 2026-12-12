@@ -1,9 +1,10 @@
 [project]
 name = "bms-ticket-notifier"
 version = "0.1.0"
-description = "Add your description here"
+description = "Polls BookMyShow for showtime changes and emails alerts via Resend"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "requests>=2.32.5",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
 ]

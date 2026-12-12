@@ -47,17 +47,11 @@ Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --frozen
-
-export BMS_URL="https://in.bookmyshow.com/movies/chennai/.../ET00123456"
-export BMS_DATES="20260318,20260319"
-export BMS_THEATRE="PVR"
-export BMS_TIME="evening,night"
-export RESEND_API_KEY="re_..."
-export RESEND_TO_EMAIL="you@example.com"
-export RESEND_TO_EMAIL="python@resend.dev"
-
+cp .env.example .env   # then fill in your values
 uv run main.py
 ```
+
+Settings are read from `.env` if it exists. Variables already exported in your shell take precedence over `.env`.
 
 ## Notifications
 

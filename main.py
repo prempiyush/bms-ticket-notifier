@@ -12,9 +12,15 @@ import sys
 import json
 from html import escape
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 import requests
+from dotenv import load_dotenv
+
+# Load a local .env (if present) before CONFIG reads the environment.
+# Real environment variables (e.g. from GitHub Actions) take precedence.
+load_dotenv()
 
 # ──────────────────────────────────────────────────────────────────────
 # CONFIGURATION — edit these or set via env vars
@@ -31,9 +37,12 @@ CONFIG = {
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
 RESEND_TO_EMAIL = os.getenv("RESEND_TO_EMAIL", "")
-RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "aviiciii@resend.dev")
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "onboarding@resend.dev")
 
 STATE_FILE = "bms_state.json"
+
+# BMS is an India-only service; show timestamps in IST regardless of host TZ.
+TZ = ZoneInfo("Asia/Kolkata")
 
 # ──────────────────────────────────────────────────────────────────────
 # CONSTANTS
@@ -322,6 +331,29 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 
+def config_fingerprint(event_code):
+    """Identifies what is being watched. If this changes between runs,
+    the old state is not comparable and must not be diffed."""
+    return {
+        "event": event_code,
+        "dates": CONFIG["dates"].strip(),
+        "theatre": CONFIG["theatre"].strip().lower(),
+        "time": CONFIG["time_period"].strip().lower(),
+    }
+
+
+def carry_over_failed(old_state, new_state, failed_dates):
+    """Keep previous entries for dates whose fetch failed this run, so a
+    transient error doesn't drop them and re-report them as NEW next run."""
+    if not failed_dates:
+        return
+    for key, s in old_state.get("shows", {}).items():
+        if s.get("date") in failed_dates:
+            new_state["shows"].setdefault(key, s)
+    for dc, status in old_state.get("dates", {}).items():
+        new_state["dates"].setdefault(dc, status)
+
+
 def build_state(shows, dates):
     """Build a comparable state dict."""
     show_state = {}
@@ -398,7 +430,7 @@ def send_email(subject, changes, shows, movie_info):
         print("  ⚠️  Skipping email — RESEND_API_KEY or RESEND_TO_EMAIL not set.")
         return
 
-    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    now_str = datetime.now(TZ).strftime("%d %b %Y, %I:%M %p IST")
     movie_name = movie_info.get("name", "Movie")
 
     # Build changes HTML
@@ -525,7 +557,7 @@ def send_email(subject, changes, shows, movie_info):
 # MAIN
 # ──────────────────────────────────────────────────────────────────────
 def main():
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
     print(f"[{now_str}] BMS Ticket Checker — CI mode")
 
     # Parse config
@@ -557,6 +589,7 @@ def main():
     # Fetch data for each date
     all_shows = []
     all_dates = []
+    failed_dates = set()
     movie_info = {"name": "Unknown", "language": ""}
 
     for dc in date_list:
@@ -564,6 +597,7 @@ def main():
                          region_slug_r, lat, lon, geohash)
         if not data:
             print(f"  ⚠️  No data for date {dc or '(default)'}")
+            failed_dates.add(dc)
             continue
 
         if movie_info["name"] == "Unknown":
@@ -589,24 +623,36 @@ def main():
 
     # Build state & detect changes
     new_state = build_state(filtered, all_dates)
+    new_state["config"] = config_fingerprint(event_code)
     old_state = load_state()
+
+    # State from before fingerprinting has no "config"; treat it as matching.
+    old_config = old_state.get("config", new_state["config"])
+    if old_state and old_config != new_state["config"]:
+        print("  ℹ️  Watch config changed since last run — "
+              "resetting baseline, no alert this run.")
+        old_state = {}
+
+    carry_over_failed(old_state, new_state, failed_dates)
 
     changes = []
     if old_state:
         changes = detect_changes(old_state, new_state)
 
-    save_state(new_state)
-
     if changes:
         print(f"\n  ⚡ {len(changes)} change(s) detected:")
         for c in changes:
             print(f"     {c}")
+        # send_email exits non-zero on failure, so state is only saved
+        # once the alert has gone out; the next run will retry it.
         send_email(
             f"BMS Alert: {movie_info['name']} - {len(changes)} change(s)",
             changes, filtered, movie_info,
         )
     else:
         print("  ✅ No changes since last check.")
+
+    save_state(new_state)
 
     # Print current status
     print(f"\n  Current status ({len(filtered)} shows):")
