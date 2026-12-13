@@ -479,6 +479,10 @@ def send_email(subject, changes, shows, movie_info):
             {rows}
         </ul>"""
 
+    # Only list shows that still have something bookable.
+    shows = [s for s in shows
+             if any(c.status != "0" for c in s.categories)]
+
     # Build shows section grouped by venue
     venue_groups = {}
     for s in shows:
@@ -518,6 +522,10 @@ def send_email(subject, changes, shows, movie_info):
             {show_rows}
         </table>"""
 
+    if not shows_html:
+        shows_html = ('<p style="margin:14px 0;font-size:13px;color:#666;">'
+                      'No shows with seats available right now.</p>')
+
     html = f"""<!doctype html>
 <html>
 <head><meta charset="utf-8"></head>
@@ -548,6 +556,8 @@ def send_email(subject, changes, shows, movie_info):
         plain_lines.extend(f"  - {c}" for c in changes)
         plain_lines.append("")
     plain_lines.append("Current Showtimes:")
+    if not venue_groups:
+        plain_lines.append("  No shows with seats available right now.")
     for vname, vshows in venue_groups.items():
         plain_lines.append(f"\n{vname}")
         for s in vshows:
