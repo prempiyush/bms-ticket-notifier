@@ -9,12 +9,14 @@ Configure via environment variables or edit the CONFIG below.
 import argparse
 import os
 import re
+import random
 import sys
+import time
 import json
 from html import escape
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlparse
 import requests
 from dotenv import load_dotenv
@@ -34,6 +36,11 @@ CONFIG = {
     "dates": os.getenv("BMS_DATES", ""),          # comma-separated YYYYMMDD, empty = from URL
     "theatre": os.getenv("BMS_THEATRE", ""),       # substring filter, empty = all
     "time_period": os.getenv("BMS_TIME", ""),      # e.g. "evening,night", empty = all
+    "format": os.getenv("BMS_FORMAT", ""),         # substring filter, e.g. "IMAX,3D", empty = all
+    "language": os.getenv("BMS_LANGUAGE", ""),     # substring filter, e.g. "Telugu,English", empty = all
+    "movie": os.getenv("BMS_MOVIE", ""),           # substring filter (cinema URLs), empty = all
+    "min_price": os.getenv("BMS_MIN_PRICE", ""),   # rupees, inclusive, empty = no minimum
+    "max_price": os.getenv("BMS_MAX_PRICE", ""),   # rupees, inclusive, empty = no maximum
 }
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
@@ -41,6 +48,9 @@ RESEND_TO_EMAIL = os.getenv("RESEND_TO_EMAIL", "")
 RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "onboarding@resend.dev")
 
 STATE_FILE = "bms_state.json"
+
+# Random pause (seconds) between consecutive BMS requests in one run.
+REQUEST_DELAY_RANGE = (2.0, 5.0)
 
 # BMS is an India-only service; show timestamps in IST regardless of host TZ.
 TZ = ZoneInfo("Asia/Kolkata")
@@ -101,6 +111,9 @@ class ShowInfo:
     time_code: str
     screen_attr: str
     categories: list[CatInfo] = field(default_factory=list)
+    movie: str = ""      # only set for cinema (venue) pages
+    format: str = ""     # e.g. "DOLBY CINEMA 3D", "MS INFVSN 2D"
+    language: str = ""   # e.g. "Telugu"
 
 @dataclass
 class DateInfo:
@@ -114,7 +127,8 @@ class DateInfo:
 def parse_bms_url(url):
     path = urlparse(url).path.strip("/")
     parts = path.split("/")
-    result = {"event_code": None, "date_code": None, "region_slug": None}
+    result = {"event_code": None, "date_code": None, "region_slug": None,
+              "venue_code": None}
     for p in parts:
         if re.match(r"^ET\d{8,}$", p):
             result["event_code"] = p
@@ -124,6 +138,17 @@ def parse_bms_url(url):
         idx = parts.index("movies")
         if idx + 1 < len(parts):
             result["region_slug"] = parts[idx + 1]
+    elif "cinemas" in parts:
+        # /cinemas/<region>/<name>/buytickets/<VENUE>/<date>
+        idx = parts.index("cinemas")
+        if idx + 1 < len(parts):
+            result["region_slug"] = parts[idx + 1]
+        if "buytickets" in parts:
+            b = parts.index("buytickets")
+            if b + 1 < len(parts) and re.match(r"^[A-Za-z0-9]{2,8}$",
+                                               parts[b + 1]) \
+                    and not parts[b + 1].isdigit():
+                result["venue_code"] = parts[b + 1].upper()
     return result
 
 
@@ -303,11 +328,121 @@ def parse_shows(data):
     return shows
 
 
+# Cinema (venue) pages: one call lists every movie/format at a cinema.
+VENUE_API_URL = "https://in.bookmyshow.com/api/v3/mobile/showtimes/byvenue"
+# Public token the BMS web app itself sends with this request.
+VENUE_API_TOKEN = "26x3aab5x746514b3b7b"
+
+
+def fetch_venue(venue_code, date_code, region_code, region_slug, venue_slug_url):
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/145.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": venue_slug_url,
+        "x-app-code": "WEBV2",
+        "x-region-code": region_code,
+        "x-region-slug": region_slug,
+    }
+    params = {
+        "dateCode": date_code or "",
+        "venueCode": venue_code,
+        "regionCode": region_code,
+        "memberId": "", "bmsId": "", "lsId": "",
+        "appCode": "WEBV2",
+        "token": VENUE_API_TOKEN,
+    }
+    try:
+        resp = requests.get(VENUE_API_URL, headers=headers,
+                            params=params, timeout=15)
+        if resp.status_code == 200:
+            return resp.json()
+        print(f"  HTTP {resp.status_code}")
+    except (requests.RequestException, ValueError) as e:
+        print(f"  Request failed: {e}")
+    return None
+
+
+def parse_venue_dates(data):
+    return [
+        DateInfo(
+            date_code=str(d.get("DateCode", "")),
+            status="NOT_OPEN" if d.get("isDisabled") else "AVAILABLE",
+        )
+        for d in data.get("ShowDatesArray", []) or []
+        if d.get("DateCode")
+    ]
+
+
+def parse_venue_shows(data, venue_code):
+    shows = []
+    for day in data.get("ShowDetails", []) or []:
+        venues = day.get("Venues") or {}
+        vname = (venues.get("VenueName") or venue_code) \
+            if isinstance(venues, dict) else venue_code
+        for ev in day.get("Event", []) or []:
+            for child in ev.get("ChildEvents", []) or []:
+                movie = (ev.get("EventTitle")
+                         or child.get("EventName", "")).strip()
+                fmt = (child.get("EventDimension") or "").strip()
+                lang = (child.get("EventLanguage") or "").strip()
+                for st in child.get("ShowTimes", []) or []:
+                    show = ShowInfo(
+                        venue_code=venue_code,
+                        venue_name=vname,
+                        session_id=str(st.get("SessionId", "")),
+                        date_code=str(st.get("ShowDateCode", "")
+                                      or str(st.get("ShowDateTime", ""))[:8]),
+                        time=st.get("ShowTime", ""),
+                        time_code=st.get("ShowTimeCode", ""),
+                        screen_attr=st.get("Attributes", "") or "",
+                        movie=movie, format=fmt, language=lang,
+                    )
+                    for cat in st.get("Categories", []) or []:
+                        show.categories.append(CatInfo(
+                            name=cat.get("PriceDesc", ""),
+                            price=cat.get("CurPrice", "0"),
+                            status=str(cat.get("AvailStatus", "")),
+                        ))
+                    shows.append(show)
+    return shows
+
+
+def show_label(s):
+    """Human label: 'Movie (format, language) 07:45 PM [attr]'."""
+    bits = [b for b in (s.format, s.language) if b]
+    head = s.movie + (f" ({', '.join(bits)})" if bits else "")
+    head = (head + " ") if head else ""
+    attr = f" [{s.screen_attr}]" if s.screen_attr else ""
+    return f"{head}{s.time}{attr}"
+
+
 # ──────────────────────────────────────────────────────────────────────
 # FILTERING
 # ──────────────────────────────────────────────────────────────────────
-def filter_shows(shows, theatre_filter, time_periods, date_codes):
+def _csv_lower(raw):
+    return [k.strip().lower() for k in raw.split(",") if k.strip()] \
+        if raw else []
+
+
+def _parse_price(raw):
+    raw = (raw or "").strip()
+    return float(raw) if raw else None
+
+
+def filter_shows(shows, theatre_filter, time_periods, date_codes,
+                 format_filter="", language_filter="", movie_filter="",
+                 min_price="", max_price=""):
     result = []
+    lo_price = _parse_price(min_price)
+    hi_price = _parse_price(max_price)
+    fmt_kws = _csv_lower(format_filter)
+    lang_kws = _csv_lower(language_filter)
+    movie_kws = _csv_lower(movie_filter)
     kws = [k.strip().lower() for k in theatre_filter.split(",")
            if k.strip()] if theatre_filter else []
     periods = [p.strip().lower() for p in time_periods.split(",")
@@ -321,6 +456,16 @@ def filter_shows(shows, theatre_filter, time_periods, date_codes):
             name_lower = s.venue_name.lower()
             if not any(k in name_lower for k in kws):
                 continue
+
+        # Movie / format / language filters (case-insensitive substring)
+        if movie_kws and not any(k in s.movie.lower() for k in movie_kws):
+            continue
+        if fmt_kws:
+            hay = f"{s.format} {s.screen_attr}".lower()
+            if not any(k in hay for k in fmt_kws):
+                continue
+        if lang_kws and not any(k in s.language.lower() for k in lang_kws):
+            continue
 
         # Date filter
         if dates_set and s.date_code and s.date_code not in dates_set:
@@ -342,6 +487,24 @@ def filter_shows(shows, theatre_filter, time_periods, date_codes):
             if not matched:
                 continue
 
+        # Price filter: keep only categories inside the range; a show with
+        # none left is dropped, so alerts only cover the tiers you want.
+        if lo_price is not None or hi_price is not None:
+            cats = []
+            for c in s.categories:
+                try:
+                    price = float(c.price)
+                except (TypeError, ValueError):
+                    continue
+                if lo_price is not None and price < lo_price:
+                    continue
+                if hi_price is not None and price > hi_price:
+                    continue
+                cats.append(c)
+            if not cats:
+                continue
+            s = replace(s, categories=cats)
+
         result.append(s)
     return result
 
@@ -362,11 +525,17 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 
-def config_fingerprint(event_code):
+def config_fingerprint(event_code, venue_code=None):
     """Identifies what is being watched. If this changes between runs,
     the old state is not comparable and must not be diffed."""
     return {
         "event": event_code,
+        "venue": venue_code,
+        "format": CONFIG["format"].strip().lower(),
+        "language": CONFIG["language"].strip().lower(),
+        "movie": CONFIG["movie"].strip().lower(),
+        "min_price": CONFIG["min_price"].strip(),
+        "max_price": CONFIG["max_price"].strip(),
         "dates": CONFIG["dates"].strip(),
         "theatre": CONFIG["theatre"].strip().lower(),
         "time": CONFIG["time_period"].strip().lower(),
@@ -393,7 +562,7 @@ def build_state(shows, dates):
             key = f"{s.venue_code}|{s.session_id}|{s.date_code}|{c.name}"
             show_state[key] = {
                 "venue": s.venue_name,
-                "time": s.time,
+                "time": show_label(s),
                 "date": s.date_code,
                 "cat": c.name,
                 "price": c.price,
@@ -423,8 +592,12 @@ def detect_changes(old_state, new_state):
     new_shows = new_state.get("shows", {})
 
     # New showtimes
+    # New categories that are already sold out are recorded in state but not
+    # announced; if one later reopens it is reported as BACK below.
     for key in set(new_shows) - set(old_shows):
         s = new_shows[key]
+        if s["status"] == "0":
+            continue
         changes.append(
             f"🆕 NEW: {s['venue']} {s['time']} [{s['date']}] "
             f"— {s['cat']} ₹{s['price']}"
@@ -452,6 +625,145 @@ def _cat_status_label(status):
     return AVAIL_STATUS_MAP.get(status, ("UNKNOWN", ""))[0]
 
 
+# Status colours: (label, text colour, background, border)
+STATUS_STYLE = {
+    "0": ("SOLD OUT",     "#6b7280", "#f3f4f6", "#d1d5db"),
+    "1": ("ALMOST FULL",  "#991b1b", "#fee2e2", "#fca5a5"),
+    "2": ("FILLING FAST", "#9a3412", "#ffedd5", "#fdba74"),
+    "3": ("AVAILABLE",    "#166534", "#dcfce7", "#86efac"),
+}
+_UNKNOWN_STYLE = ("UNKNOWN", "#374151", "#f3f4f6", "#d1d5db")
+
+
+def _fmt_date(code):
+    try:
+        return datetime.strptime(code, "%Y%m%d").strftime("%a %d %b")
+    except (ValueError, TypeError):
+        return code or "—"
+
+
+def _chip(c):
+    label, fg, bg, border = STATUS_STYLE.get(c.status, _UNKNOWN_STYLE)
+    sold = c.status == "0"
+    deco = "text-decoration:line-through;" if sold else ""
+    return (
+        f'<span style="display:inline-block;margin:2px 6px 2px 0;'
+        f'padding:3px 9px;border-radius:12px;font-size:12px;line-height:1.3;'
+        f'background:{bg};color:{fg};border:1px solid {border};">'
+        f'<span style="{deco}font-weight:600;">{escape(c.name)} '
+        f'₹{escape(str(c.price)).replace(".00", "")}</span> '
+        f'<span style="font-size:10px;letter-spacing:.04em;">{label}</span>'
+        f'</span>'
+    )
+
+
+def _changes_html(changes):
+    if not changes:
+        return ""
+    rows = ""
+    for ch in changes:
+        if ch.startswith("🆕"):
+            tag, bar, bg = "NEW SHOW", "#2563eb", "#eff6ff"
+        elif ch.startswith("📅"):
+            tag, bar, bg = "DATE OPEN", "#7c3aed", "#f5f3ff"
+        else:  # back in stock
+            tag, bar, bg = "BACK IN STOCK", "#16a34a", "#f0fdf4"
+        # Drop "<emoji> LABEL:" prefix; show dates as "Fri 18 Dec".
+        body = re.sub(r"^\S+\s+(?:NEW DATE OPENED|NEW|BACK):?\s*", "", ch)
+        lead = "" if re.fullmatch(r"\d{8}", body.strip()) else "on "
+        body = re.sub(r"\[?(\d{8})\]?",
+                      lambda m: f"{lead}{_fmt_date(m.group(1))}", body)
+        rows += (
+            f'<tr><td style="padding:3px 0;">'
+            f'<div style="border-left:4px solid {bar};background:{bg};'
+            f'padding:9px 12px;border-radius:6px;font-size:13px;'
+            f'line-height:1.5;">'
+            f'<span style="display:inline-block;margin-right:8px;'
+            f'padding:1px 7px;border-radius:4px;background:{bar};'
+            f'color:#ffffff;font-size:10px;font-weight:700;'
+            f'letter-spacing:.06em;">{tag}</span>'
+            f'{escape(body)}</div></td></tr>'
+        )
+    return (
+        '<div style="font-size:15px;font-weight:700;color:#111827;'
+        'margin:0 0 6px 0;">Changes detected</div>'
+        f'<table role="presentation" width="100%" cellpadding="0" '
+        f'cellspacing="0" style="margin-bottom:18px;">{rows}</table>'
+    )
+
+
+def _summary_html(shows):
+    counts = {"3": 0, "2": 0, "1": 0}
+    for s in shows:
+        for c in s.categories:
+            if c.status in counts:
+                counts[c.status] += 1
+    if not any(counts.values()):
+        return ""
+    chips = ""
+    for st in ("3", "2", "1"):
+        if counts[st]:
+            label, fg, bg, border = STATUS_STYLE[st]
+            chips += (
+                f'<span style="display:inline-block;margin:0 8px 8px 0;'
+                f'padding:6px 12px;border-radius:8px;background:{bg};'
+                f'color:{fg};border:1px solid {border};font-size:12px;">'
+                f'<span style="font-size:18px;font-weight:700;">'
+                f'{counts[st]}</span> {label.lower()}</span>'
+            )
+    return (f'<div style="margin:0 0 12px 0;">{chips}'
+            f'<div style="font-size:11px;color:#6b7280;">'
+            f'seat categories across {len(shows)} show(s)</div></div>')
+
+
+def _shows_html(venue_groups):
+    if not venue_groups:
+        return ('<p style="margin:14px 0;font-size:13px;color:#6b7280;">'
+                'No shows with seats available right now.</p>')
+    out = ""
+    for vname, vshows in venue_groups.items():
+        show_movie = any(s.movie for s in vshows)
+        out += (f'<div style="margin:16px 0 4px 0;font-size:14px;'
+                f'font-weight:700;color:#111827;">📍 {escape(vname)}</div>')
+        by_date = {}
+        for s in vshows:
+            by_date.setdefault(s.date_code, []).append(s)
+        for dc in sorted(by_date):
+            rows = ""
+            for s in by_date[dc]:
+                detail = ""
+                if show_movie:
+                    bits = [b for b in (s.format, s.language) if b]
+                    detail = (
+                        f'<div style="font-weight:600;font-size:13px;">'
+                        f'{escape(s.movie)}</div>'
+                        f'<div style="font-size:11px;color:#6b7280;">'
+                        f'{escape(" · ".join(bits))}</div>'
+                    )
+                attr = (f'<div style="font-size:10px;color:#9ca3af;">'
+                        f'{escape(s.screen_attr)}</div>'
+                        if s.screen_attr else "")
+                chips = "".join(_chip(c) for c in s.categories)
+                rows += (
+                    '<tr>'
+                    '<td style="padding:8px 8px 8px 0;border-bottom:'
+                    '1px solid #f3f4f6;vertical-align:top;white-space:nowrap;'
+                    f'width:96px;font-size:13px;font-weight:700;">{escape(s.time)}{attr}</td>'
+                    + (f'<td style="padding:8px;border-bottom:1px solid #f3f4f6;'
+                       f'vertical-align:top;width:150px;">{detail}</td>' if show_movie else "")
+                    + f'<td style="padding:6px 0;border-bottom:1px solid '
+                      f'#f3f4f6;vertical-align:top;">{chips}</td></tr>'
+                )
+            out += (
+                f'<div style="margin:10px 0 2px 0;font-size:12px;'
+                f'font-weight:700;color:#e11d48;text-transform:uppercase;'
+                f'letter-spacing:.05em;">{escape(_fmt_date(dc))}</div>'
+                f'<table role="presentation" width="100%" cellpadding="0" '
+                f'cellspacing="0" style="table-layout:fixed;">{rows}</table>'
+            )
+    return out
+
+
 def send_email(subject, changes, shows, movie_info):
     api_key = RESEND_API_KEY.strip()
     to = RESEND_TO_EMAIL.strip()
@@ -464,88 +776,54 @@ def send_email(subject, changes, shows, movie_info):
     now_str = datetime.now(TZ).strftime("%d %b %Y, %I:%M %p IST")
     movie_name = movie_info.get("name", "Movie")
 
-    # Build changes HTML
-    changes_html = ""
-    if changes:
-        rows = "".join(
-            f'<li style="padding:3px 0;font-size:14px;">{escape(c)}</li>'
-            for c in changes
-        )
-        changes_html = f"""
-        <h3 style="margin:0 0 8px 0;font-size:15px;font-weight:bold;color:#333;">
-            Changes Detected
-        </h3>
-        <ul style="margin:0 0 20px 0;padding-left:20px;line-height:1.6;color:#333;">
-            {rows}
-        </ul>"""
-
     # Only list shows that still have something bookable.
     shows = [s for s in shows
              if any(c.status != "0" for c in s.categories)]
 
-    # Build shows section grouped by venue
+    # Group: venue -> date -> shows (insertion order = BMS order)
     venue_groups = {}
     for s in shows:
         venue_groups.setdefault(s.venue_name, []).append(s)
 
-    shows_html = ""
-    for vname, vshows in venue_groups.items():
-        show_rows = ""
-        for s in vshows:
-            cats = " | ".join(
-                f"{escape(c.name)} Rs.{escape(c.price)} ({_cat_status_label(c.status)})"
-                for c in s.categories
-            )
-            fmt = f" [{escape(s.screen_attr)}]" if s.screen_attr else ""
-            show_rows += (
-                f'<tr>'
-                f'<td style="padding:5px 8px;border-bottom:1px solid #ddd;'
-                f'font-size:13px;vertical-align:top;">'
-                f'{escape(s.time)}{fmt}</td>'
-                f'<td style="padding:5px 8px;border-bottom:1px solid #ddd;'
-                f'font-size:13px;vertical-align:top;">'
-                f'{cats}</td>'
-                f'</tr>'
-            )
-
-        shows_html += f"""
-        <p style="margin:14px 0 4px 0;font-size:14px;font-weight:bold;color:#333;">
-            {escape(vname)}
-        </p>
-        <table style="width:100%;border-collapse:collapse;font-size:13px;">
-            <tr style="background:#f5f5f5;">
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid #ddd;
-                           font-weight:bold;">Time</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid #ddd;
-                           font-weight:bold;">Categories</th>
-            </tr>
-            {show_rows}
-        </table>"""
-
-    if not shows_html:
-        shows_html = ('<p style="margin:14px 0;font-size:13px;color:#666;">'
-                      'No shows with seats available right now.</p>')
+    changes_html = _changes_html(changes)
+    summary_html = _summary_html(shows)
+    shows_html = _shows_html(venue_groups)
 
     html = f"""<!doctype html>
 <html>
-<head><meta charset="utf-8"></head>
-<body style="margin:0;padding:24px;font-family:Arial,Helvetica,sans-serif;
-             font-size:14px;color:#333;background:#fff;">
-    <h2 style="margin:0 0 4px 0;font-size:18px;color:#111;">
-        BMS Alert: {escape(movie_name)}
-    </h2>
-    <p style="margin:0 0 20px 0;font-size:13px;color:#666;">
-        {escape(now_str)}
-    </p>
-    <hr style="border:none;border-top:1px solid #ddd;margin:0 0 20px 0;">
+<head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light only"></head>
+<body style="margin:0;padding:0;background:#f3f4f6;
+             font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;
+             color:#1f2937;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"
+       style="background:#f3f4f6;padding:24px 12px;">
+<tr><td align="center">
+<table role="presentation" width="640" cellpadding="0" cellspacing="0"
+       style="max-width:640px;width:100%;background:#ffffff;border-radius:12px;
+              overflow:hidden;border:1px solid #e5e7eb;">
+  <tr><td style="background:#e11d48;padding:18px 24px;">
+    <div style="font-size:12px;letter-spacing:.08em;text-transform:uppercase;
+                color:#fecdd3;">BMS Ticket Alert</div>
+    <div style="font-size:20px;font-weight:700;color:#ffffff;margin-top:2px;">
+      {escape(movie_name)}</div>
+    <div style="font-size:12px;color:#fecdd3;margin-top:4px;">
+      {escape(now_str)}</div>
+  </td></tr>
+  <tr><td style="padding:20px 24px 8px 24px;">
+    {summary_html}
     {changes_html}
-    <h3 style="margin:0 0 8px 0;font-size:15px;font-weight:bold;color:#333;">
-        Current Showtimes
-    </h3>
+    <div style="font-size:15px;font-weight:700;color:#111827;
+                margin:4px 0 4px 0;">Current Showtimes</div>
     {shows_html}
-    <p style="margin:24px 0 0 0;font-size:12px;color:#999;">
-        This is an automated alert from BMS Ticket Notifier.
-    </p>
+  </td></tr>
+  <tr><td style="padding:16px 24px 20px 24px;font-size:11px;color:#9ca3af;
+                 border-top:1px solid #f3f4f6;">
+    Automated alert from BMS Ticket Notifier.
+  </td></tr>
+</table>
+</td></tr></table>
 </body>
 </html>"""
 
@@ -565,8 +843,8 @@ def send_email(subject, changes, shows, movie_info):
                 f"{c.name} Rs.{c.price} ({_cat_status_label(c.status)})"
                 for c in s.categories
             )
-            fmt = f" [{s.screen_attr}]" if s.screen_attr else ""
-            plain_lines.append(f"  {s.time}{fmt} - {cats}")
+            plain_lines.append(
+                f"  {_fmt_date(s.date_code)} {show_label(s)} - {cats}")
     plain_lines.extend(["", "This is an automated alert from BMS Ticket Notifier."])
     plain = "\n".join(plain_lines)
 
@@ -603,13 +881,21 @@ def main(dry_run=False):
           f"{' — DRY RUN (no email, state not saved)' if dry_run else ''}")
 
     # Parse config
+    try:
+        _parse_price(CONFIG["min_price"])
+        _parse_price(CONFIG["max_price"])
+    except ValueError:
+        print("  ❌ BMS_MIN_PRICE / BMS_MAX_PRICE must be numbers (rupees).")
+        sys.exit(1)
+
     parsed = parse_bms_url(CONFIG["url"])
     event_code = parsed["event_code"]
     region_slug = parsed["region_slug"]
     url_date = parsed.get("date_code", "")
+    venue_code = parsed.get("venue_code")
 
-    if not event_code or not region_slug:
-        print("  ❌ Invalid BMS_URL. Could not extract event/region.")
+    if not (event_code or venue_code) or not region_slug:
+        print("  ❌ Invalid BMS_URL. Could not extract event/venue/region.")
         sys.exit(1)
 
     region_code, region_slug_r, lat, lon, geohash = resolve_region(
@@ -629,8 +915,9 @@ def main(dry_run=False):
     else:
         date_list = [""]
 
-    print(f"  Event: {event_code}  Region: {region_code}  "
-          f"Dates: {date_list}")
+    target = (f"Venue: {venue_code}" if venue_code
+              else f"Event: {event_code}")
+    print(f"  {target}  Region: {region_code}  Dates: {date_list}")
 
     # Fetch data for each date
     all_shows = []
@@ -638,24 +925,60 @@ def main(dry_run=False):
     failed_dates = set()
     movie_info = {"name": "Unknown", "language": ""}
 
+    # Every response lists which dates are open, so after the first fetch we
+    # skip dates BMS says are closed; if one opens, the list shows it next run.
+    is_closed = None
+    skipped = []
+    fetched = 0
+
     for dc in date_list:
-        data = fetch_bms(event_code, dc, region_code,
-                         region_slug_r, lat, lon, geohash)
+        if is_closed and dc and is_closed(dc):
+            skipped.append(dc)
+            continue
+        if fetched:
+            time.sleep(random.uniform(*REQUEST_DELAY_RANGE))
+        fetched += 1
+        if venue_code:
+            data = fetch_venue(venue_code, dc, region_code, region_slug_r,
+                               CONFIG["url"])
+        else:
+            data = fetch_bms(event_code, dc, region_code,
+                             region_slug_r, lat, lon, geohash)
         if not data:
             print(f"  ⚠️  No data for date {dc or '(default)'}")
             failed_dates.add(dc)
             continue
 
+        if venue_code:
+            dates_here = parse_venue_dates(data)
+            all_dates.extend(dates_here)
+            all_shows.extend(parse_venue_shows(data, venue_code))
+            if is_closed is None and dates_here:
+                # Cinema lists only dates with shows; absent = nothing there.
+                open_set = {d.date_code for d in dates_here
+                            if d.status != "NOT_OPEN"}
+                is_closed = lambda c, o=open_set: c not in o
+            continue
+
         if movie_info["name"] == "Unknown":
             movie_info = parse_movie_info(data)
 
-        all_dates.extend(parse_dates(data))
+        dates_here = parse_dates(data)
+        all_dates.extend(dates_here)
         all_shows.extend(parse_shows(data))
+        if is_closed is None and dates_here:
+            closed_set = {d.date_code for d in dates_here
+                          if d.status == "NOT_OPEN"}
+            is_closed = lambda c, x=closed_set: c in x
+
+    if skipped:
+        print(f"  ⏭️  Skipped {len(skipped)} closed date(s): {skipped}")
 
     # Each date's response can repeat shows from neighbouring dates.
     seen, unique = set(), []
     for sh in all_shows:
-        k = (sh.venue_code, sh.session_id, sh.date_code)
+        k = (sh.venue_code, sh.session_id, sh.date_code, sh.movie,
+             sh.format, sh.language)
         if k not in seen:
             seen.add(k)
             unique.append(sh)
@@ -665,6 +988,14 @@ def main(dry_run=False):
         print("  ❌ No showtimes found.")
         sys.exit(0)
 
+    if venue_code:
+        if all_shows:
+            movie_info["name"] = all_shows[0].venue_name
+    else:
+        # Cinema pages carry per-show language; movie pages only have it
+        # at movie level, so use that for the language filter.
+        for sh in all_shows:
+            sh.language = sh.language or movie_info["language"]
     print(f"  🎬 {movie_info['name']}  {movie_info['language']}")
 
     # Apply filters
@@ -673,12 +1004,17 @@ def main(dry_run=False):
         CONFIG["theatre"],
         CONFIG["time_period"],
         ",".join(date_list) if raw_dates else "",
+        CONFIG["format"],
+        CONFIG["language"],
+        CONFIG["movie"],
+        CONFIG["min_price"],
+        CONFIG["max_price"],
     )
     print(f"  📊 {len(filtered)} showtime(s) after filters")
 
     # Build state & detect changes
     new_state = build_state(filtered, all_dates)
-    new_state["config"] = config_fingerprint(event_code)
+    new_state["config"] = config_fingerprint(event_code, venue_code)
     old_state = load_state()
 
     # State saved before fingerprinting existed has no "config"; we can't
@@ -720,8 +1056,7 @@ def main(dry_run=False):
             f"{c.name}=₹{c.price}({AVAIL_STATUS_MAP.get(c.status, ('?',''))[0]})"
             for c in s.categories
         )
-        fmt = f"|{s.screen_attr}" if s.screen_attr else ""
-        print(f"    {s.venue_name} — {s.time}{fmt} [{s.date_code}] — {cats}")
+        print(f"    {s.venue_name} — {show_label(s)} [{s.date_code}] — {cats}")
 
     print("\n  Done.")
 

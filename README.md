@@ -30,10 +30,14 @@ Go to **Settings → Secrets and variables → Actions → Variables** and add:
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `BMS_URL` | BookMyShow ticket page URL | `https://in.bookmyshow.com/movies/chennai/.../ET00123456` |
+| `BMS_URL` | BookMyShow ticket page URL: a movie page or a cinema page | `https://in.bookmyshow.com/movies/chennai/.../ET00123456` or `https://in.bookmyshow.com/cinemas/hyderabad/allu-cinemas-kokapet/buytickets/ALUC/20261218` |
 | `BMS_DATES` | Dates to monitor, comma-separated. Each entry is `YYYYMMDD` or `nextN` (today + the following N-1 days, IST, e.g. `next7`, `next10`). They can be mixed. Leave empty to auto-detect from URL. | `20260318,20260319` or `next7` |
 | `BMS_THEATRE` | Filter by theatre name (substring match, comma-separated) | `PVR,IMAX` |
 | `BMS_TIME` | Filter by time period (comma-separated) | `evening,night` |
+| `BMS_FORMAT` | Filter by format (case-insensitive substring, comma-separated). Matches the format name (e.g. `DOLBY CINEMA 3D`, `MS INFVSN 2D`) and the screen attribute (e.g. `LASER 4K ATMOS`). | `3D,dolby` |
+| `BMS_LANGUAGE` | Filter by language (case-insensitive substring, comma-separated) | `Telugu,English` |
+| `BMS_MIN_PRICE` / `BMS_MAX_PRICE` | Only watch seat categories priced within this range (rupees, inclusive, either can be empty). Shows with no category in range are ignored. | `300` / `600` |
+| `BMS_MOVIE` | Filter by movie name on cinema pages (case-insensitive substring, comma-separated) | `avengers` |
 
 **Time periods:** `morning` (6–12), `afternoon` (12–16), `evening` (16–19), `night` (19–24)
 

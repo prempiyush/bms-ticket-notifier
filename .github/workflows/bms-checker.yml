@@ -34,6 +34,11 @@ jobs:
           BMS_DATES: ${{ vars.BMS_DATES }}
           BMS_THEATRE: ${{ vars.BMS_THEATRE }}
           BMS_TIME: ${{ vars.BMS_TIME }}
+          BMS_FORMAT: ${{ vars.BMS_FORMAT }}
+          BMS_LANGUAGE: ${{ vars.BMS_LANGUAGE }}
+          BMS_MOVIE: ${{ vars.BMS_MOVIE }}
+          BMS_MIN_PRICE: ${{ vars.BMS_MIN_PRICE }}
+          BMS_MAX_PRICE: ${{ vars.BMS_MAX_PRICE }}
         run: uv run main.py
 
       - name: Commit updated state
