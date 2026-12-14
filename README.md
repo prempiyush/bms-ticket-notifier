@@ -2,7 +2,7 @@
 
 Automatically monitors [BookMyShow](https://in.bookmyshow.com) for ticket availability and sends you an email alert when something changes.
 
-Runs every n minutes via GitHub Actions. (You can set it via cron jobs, tho GH Actions doesn't kick in accurately)
+Runs on a schedule via cron on your own machine (a GitHub Actions workflow is also included, but its schedule is not reliable).
 
 ## How It Works
 
@@ -10,26 +10,32 @@ Runs every n minutes via GitHub Actions. (You can set it via cron jobs, tho GH A
 2. Compares results with the previous check (stored in `bms_state.json`)
 3. Sends an HTML email via [Resend](https://resend.com) if anything changed (new shows, dates opening, availability updates)
 
-## Setup
+## Setup (cron)
 
-### 1. Fork this repository
+Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 
-### 2. Set GitHub Secrets
+```bash
+git clone <this repo> && cd bms-ticket-notifier
+uv sync --frozen
+cp .env.example .env   # fill in the values below
+.venv/bin/python main.py --dry-run   # sanity check: no email, no state saved
+```
 
-Go to **Settings → Secrets and variables → Actions** and add:
+Then add a cron entry with `crontab -e`. This runs every 15 minutes from 6am to 11:45pm:
 
-| Secret | Description |
-|--------|-------------|
-| `RESEND_API_KEY` | API key from [resend.com](https://resend.com) |
-| `RESEND_FROM_EMAIL` | Email address to send notifications (use your own domain email or anything@resend.dev) |
-| `RESEND_TO_EMAIL` | Email address to receive notifications |
+```cron
+*/15 6-23 * * * cd /path/to/bms-ticket-notifier && .venv/bin/python main.py >> run.log 2>&1
+```
 
-### 3. Set GitHub Variables
+Use the full path to the venv Python (cron has no shell aliases such as `uv`). The first run after any config change only records a baseline and sends no email. Check `run.log` if alerts don't arrive.
 
-Go to **Settings → Secrets and variables → Actions → Variables** and add:
+### Configuration (`.env`)
 
 | Variable | Description | Example |
 |----------|-------------|---------|
+| `RESEND_API_KEY` | API key from [resend.com](https://resend.com) | |
+| `RESEND_FROM_EMAIL` | Sender address (your own domain, or anything@resend.dev) | |
+| `RESEND_TO_EMAIL` | Address that receives notifications | |
 | `BMS_URL` | BookMyShow ticket page URL: a movie page or a cinema page | `https://in.bookmyshow.com/movies/chennai/.../ET00123456` or `https://in.bookmyshow.com/cinemas/hyderabad/allu-cinemas-kokapet/buytickets/ALUC/20261218` |
 | `BMS_DATES` | Dates to monitor, comma-separated. Each entry is `YYYYMMDD` or `nextN` (today + the following N-1 days, IST, e.g. `next7`, `next10`). They can be mixed. Leave empty to auto-detect from URL. | `20260318,20260319` or `next7` |
 | `BMS_THEATRE` | Filter by theatre name (substring match, comma-separated) | `PVR,IMAX` |
@@ -41,29 +47,26 @@ Go to **Settings → Secrets and variables → Actions → Variables** and add:
 
 **Time periods:** `morning` (6–12), `afternoon` (12–16), `evening` (16–19), `night` (19–24)
 
-### 4. Trigger the workflow
-
-Go to **Actions → BMS Ticket Checker** and click **Run workflow**, or wait for it to run automatically every 30 minutes.
-
-## Local Usage
-
-Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/).
+## Manual runs
 
 ```bash
-uv sync --frozen
-cp .env.example .env   # then fill in your values
-uv run main.py
+uv run main.py             # same as cron
+uv run main.py --dry-run   # fetch and diff without sending email or saving state
 ```
 
-Add `--dry-run` to fetch and diff without sending email or saving state: `uv run main.py --dry-run`.
+Settings are read from `.env`. Variables already exported in your shell take precedence over `.env`.
 
-Settings are read from `.env` if it exists. Variables already exported in your shell take precedence over `.env`.
+### GitHub Actions (optional)
+
+The workflow in `.github/workflows/bms-checker.yml` runs the same script every 30 minutes. Put the variables above under **Settings → Secrets and variables → Actions** (the three `RESEND_*` as secrets, the `BMS_*` as variables). Disable it in the Actions tab if you use cron, so you don't get duplicate alerts.
 
 ## Notifications
 
 You'll receive an email when:
-- A new showtime is added
+- A new showtime is added (new categories that are already sold out are not announced, but alert as BACK if they reopen)
 - A date opens for booking
 - Seat availability changes (e.g. sold out → available)
 
 Emails show a summary of what changed and the current status of all monitored shows, grouped by theatre.
+
+Each showtime in the email links to its BookMyShow seat layout.

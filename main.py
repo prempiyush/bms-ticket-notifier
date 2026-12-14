@@ -114,6 +114,8 @@ class ShowInfo:
     movie: str = ""      # only set for cinema (venue) pages
     format: str = ""     # e.g. "DOLBY CINEMA 3D", "MS INFVSN 2D"
     language: str = ""   # e.g. "Telugu"
+    event_code: str = "" # ET code of this movie/format variant
+    url: str = ""        # seat-layout link, filled in main()
 
 @dataclass
 class DateInfo:
@@ -390,6 +392,7 @@ def parse_venue_shows(data, venue_code):
                          or child.get("EventName", "")).strip()
                 fmt = (child.get("EventDimension") or "").strip()
                 lang = (child.get("EventLanguage") or "").strip()
+                ecode = (child.get("EventCode") or "").strip()
                 for st in child.get("ShowTimes", []) or []:
                     show = ShowInfo(
                         venue_code=venue_code,
@@ -401,6 +404,7 @@ def parse_venue_shows(data, venue_code):
                         time_code=st.get("ShowTimeCode", ""),
                         screen_attr=st.get("Attributes", "") or "",
                         movie=movie, format=fmt, language=lang,
+                        event_code=ecode,
                     )
                     for cat in st.get("Categories", []) or []:
                         show.categories.append(CatInfo(
@@ -744,11 +748,16 @@ def _shows_html(venue_groups):
                         f'{escape(s.screen_attr)}</div>'
                         if s.screen_attr else "")
                 chips = "".join(_chip(c) for c in s.categories)
+                time_html = escape(s.time)
+                if s.url:
+                    time_html = (f'<a href="{escape(s.url, quote=True)}" '
+                                 f'style="color:#e11d48;text-decoration:none;">'
+                                 f'{time_html} ↗</a>')
                 rows += (
                     '<tr>'
                     '<td style="padding:8px 8px 8px 0;border-bottom:'
                     '1px solid #f3f4f6;vertical-align:top;white-space:nowrap;'
-                    f'width:96px;font-size:13px;font-weight:700;">{escape(s.time)}{attr}</td>'
+                    f'width:96px;font-size:13px;font-weight:700;">{time_html}{attr}</td>'
                     + (f'<td style="padding:8px;border-bottom:1px solid #f3f4f6;'
                        f'vertical-align:top;width:150px;">{detail}</td>' if show_movie else "")
                     + f'<td style="padding:6px 0;border-bottom:1px solid '
@@ -983,6 +992,14 @@ def main(dry_run=False):
             seen.add(k)
             unique.append(sh)
     all_shows = unique
+
+    # Deep link to each show's seat layout.
+    for sh in all_shows:
+        ec = sh.event_code or event_code
+        if ec and sh.session_id:
+            sh.url = (f"https://in.bookmyshow.com/movies/"
+                      f"{region_code.lower()}/seat-layout/{ec}/"
+                      f"{sh.venue_code}/{sh.session_id}/{sh.date_code}")
 
     if not all_shows:
         print("  ❌ No showtimes found.")
